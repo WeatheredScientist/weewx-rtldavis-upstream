@@ -114,6 +114,43 @@ def logerr(msg):
 DRIVER_NAME = 'Rtldavis'
 DRIVER_VERSION = '0.20'
 
+# --- Rain-counter glitch filter -------------------------------------------------
+# The Davis rain counter is 7-bit (0..127) and wraps at 128. A GENUINE wraparound
+# is therefore a LARGE negative delta (near -128). A SMALL negative delta is not a
+# wraparound -- it is a corrupt reading -- and adding 128 to it manufactures rain
+# that never fell.
+#
+# Corrupt readings do arrive with a valid CRC. CRC-16 cannot miss a single-bit
+# error, but a multi-bit pattern can be a valid codeword and slip through. See
+# issue #15: two frames 262 us apart (the ISS transmits every ~2.5 s) differing in
+# 4 bits, both passing CRC. That is one RF burst decoded twice by the demodulator,
+# the copy picking up bit errors on the way.
+#
+# MAX_PLAUSIBLE_TIPS additionally caps implausibly large POSITIVE deltas (a high
+# bit flipping on directly). 60 tips = 0.60 in between two received packets is far
+# above any real rain rate -- the world 1-minute rainfall record is ~1.23 in -- yet
+# safely below the characteristic 64/128 glitch magnitudes.
+MAX_PLAUSIBLE_TIPS = 60
+RAIN_WRAPAROUND_THRESHOLD = -100
+
+
+def rain_delta_tips(last_count, new_count, max_tips=MAX_PLAUSIBLE_TIPS):
+    """Rain tips between two 7-bit rain-counter readings.
+
+    Returns None when the delta is not physically plausible, so the caller can
+    record a MISSING value instead of inventing rain. A pure function, so it can
+    be unit-tested against recorded glitch signatures.
+    """
+    if last_count is None:
+        return 0
+    delta = new_count - last_count
+    if delta < RAIN_WRAPAROUND_THRESHOLD:   # genuine 127 -> 0 wraparound
+        delta += 128
+    if delta < 0 or delta > max_tips:       # decode glitch, or implausible spike
+        return None
+    return delta
+
+
 weewx.units.obs_group_dict['frequency'] = 'group_frequency'
 weewx.units.USUnits['group_frequency'] = 'hertz'
 weewx.units.MetricUnits['group_frequency'] = 'hertz'
@@ -853,20 +890,22 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
                 packet[k] = data[self.sensor_map[k]]
         # convert the rain count to a rain delta measure
         if 'rain_count' in data:
-            if self.last_rain_count is not None:
-                rain_count = data['rain_count'] - self.last_rain_count
+            rain_count = rain_delta_tips(self.last_rain_count,
+                                         data['rain_count'])
+            if rain_count is None:
+                # Implausible delta -- a corrupt reading, not rain. Leave 'rain'
+                # out of the packet entirely so weewx records a missing value.
+                # Inventing 0 would be a lie in the other direction, and adding
+                # 128 (the old behaviour) manufactured phantom rain.
+                loginf("implausible rain counter delta rejected: "
+                       "last_rain_count=%s rain_count=%s" %
+                       (self.last_rain_count, data['rain_count']))
             else:
-                rain_count = 0
-            # handle rain counter wrap around from 127 to 0
-            if rain_count < 0:
-                loginf("rain counter wraparound detected rain_count=%s" %
-                       rain_count)
-                rain_count += 128
+                packet['rain'] = float(rain_count) * self.rain_per_tip
+                if DEBUG_RAIN:
+                    logdbg("rain=%s rain_count=%s last_rain_count=%s" %
+                           (packet['rain'], rain_count, self.last_rain_count))
             self.last_rain_count = data['rain_count']
-            packet['rain'] = float(rain_count) * self.rain_per_tip
-            if DEBUG_RAIN:
-                logdbg("rain=%s rain_count=%s last_rain_count=%s" %
-                       (packet['rain'], rain_count, self.last_rain_count))
         packet['dateTime'] = int(time.time() + 0.5)
         packet['usUnits'] = weewx.METRICWX
         return packet
