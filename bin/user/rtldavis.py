@@ -1185,10 +1185,23 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
                 # 81 00 00 59 45 00 A3 E6 (analog temp)
                 # 81 00 DB FF C3 00 AB F8 (no sensor)
                 temp_raw = (pkt[3] << 4) + (pkt[4] >> 4)  # 12-bits temp value
-                if temp_raw != 0xFFC:
+                # 0xFFC and 0xFF8 both mean "no sensor" (weewx-meteostick
+                # checks both; only 0xFFC was handled here)
+                if temp_raw not in (0xFFC, 0xFF8):
                     if pkt[4] & 0x8:
-                        # digital temp sensor
-                        temp_f = temp_raw / 10.0
+                        # digital temp sensor -- the 12-bit field is signed
+                        # (two's complement); decoded unsigned, every reading
+                        # below 0 F comes back as roughly +400 F (see #19).
+                        # Subtracting 4096 keeps the field masked to 12 bits,
+                        # so the flag bits in the low nibble of pkt[4] stay
+                        # out of the value. (weewx-meteostick's
+                        # -(temp_raw ^ 0xFFF) is one's complement: it reads
+                        # 0.1 F warm on every negative and maps both 0xFFF
+                        # and 0x000 to 0.0 F.)
+                        if temp_raw & 0x800:
+                            temp_f = (temp_raw - 0x1000) / 10.0
+                        else:
+                            temp_f = temp_raw / 10.0
                         temp_c = weewx.wxformulas.FtoC(temp_f) # C
                         dbg_parse(2, "digital temp_raw=0x%03x temp_f=%s temp_c=%s"
                                   % (temp_raw, temp_f, temp_c))
